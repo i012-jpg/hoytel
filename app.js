@@ -283,7 +283,9 @@ function canAccessView(view) {
   return false;
 }
 function setStaffProfile() {
-  document.getElementById("staff-role-label").textContent=staffRole?`${staffRole} staff`:"Staff access";
+  const staffRoleLabel=document.getElementById("staff-role-label");
+  staffRoleLabel.textContent=staffRole?`${staffRole} staff`:"";
+  staffRoleLabel.hidden=!staffRole;
   const staffAuthButton=document.getElementById("staff-auth-button");
   staffAuthButton.textContent="Sign out";
   staffAuthButton.hidden=!staffRole;
