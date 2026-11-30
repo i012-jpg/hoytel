@@ -12,6 +12,8 @@ const DEFAULT_MENU = [
 ];
 const STORAGE_KEY = "mehfil-hotel-app-v1";
 const ORDER_TRACKING_STORAGE_KEY = "hotel-order-tracking-v1";
+const CUSTOMER_ORDER_HISTORY_STORAGE_KEY = "hotel-customer-order-history-v1";
+const MAX_CUSTOMER_ORDER_HISTORY = 20;
 const DEFAULT_HOTEL_NAME = "I.M HOTEL";
 const DEFAULT_HOTEL_SETTINGS = {name:DEFAULT_HOTEL_NAME,opens_at:"09:00:00",closes_at:"23:00:00",accepting_orders:true,upi_id:"",upi_qr_url:""};
 let state = loadState();
@@ -36,7 +38,15 @@ let customerTrackedOrder = null;
 let customerTrackingToken = null;
 let customerTrackingTimer = null;
 let customerTrackingRequestActive = false;
+let customerCancellationPending = false;
 let customerTrackingError = "";
+let customerOrderTokens = [];
+let customerOrderHistory = [];
+let customerOrderHistoryLoading = false;
+let customerOrderHistoryError = "";
+let customerOrderStorageError = "";
+let customerHistoryRequestActive = false;
+let customerHistoryRefreshQueued = false;
 let offerExpiryTimer = null;
 let offerSetupMissing = false;
 let editingDishId = "";
@@ -45,6 +55,9 @@ let analyticsRefreshTimer = null;
 let salesReportRefreshTimer = null;
 let salesReportRequest = 0;
 let staffManagementRequest = false;
+let couponApplied = "";
+const COUPON_CODE = "H5HOTEL10";
+const COUPON_USED_KEY = "hotel-h5hotel10-used-v1";
 
 function loadState() {
   try {
@@ -56,10 +69,10 @@ function loadState() {
     const savedSettings=saved.hotelSettings&&typeof saved.hotelSettings==="object"?saved.hotelSettings:{};
     const hotelSettings={...DEFAULT_HOTEL_SETTINGS,...savedSettings,name:savedHotelName.length>0&&savedHotelName.length<=80?savedHotelName:DEFAULT_HOTEL_NAME};
     const menuCategories=Array.isArray(saved.menuCategories)?saved.menuCategories.filter(category=>category&&typeof category.name==="string"&&Number.isInteger(category.sortOrder)):[];
-    return {orders:Array.isArray(saved.orders)?saved.orders:[],feedback:Array.isArray(saved.feedback)?saved.feedback:[],offers,addedDishes,removedDishIds,menuCategories,hotelName:hotelSettings.name,hotelSettings,analytics:null,salesReport:null,salesReportPeriod:"today",staffMembers:[],staffManagementError:"",orderHasMore:false};
+    return {orders:Array.isArray(saved.orders)?saved.orders:[],feedback:Array.isArray(saved.feedback)?saved.feedback:[],offers,coupons:[],addedDishes,removedDishIds,menuCategories,hotelName:hotelSettings.name,hotelSettings,analytics:null,salesReport:null,salesReportPeriod:"today",staffMembers:[],staffManagementError:"",orderHasMore:false};
   } catch (error) {
     console.error("Could not read saved restaurant data.", error);
-    return {orders:[],feedback:[],offers:[],addedDishes:[],removedDishIds:[],menuCategories:[],hotelName:DEFAULT_HOTEL_NAME,hotelSettings:{...DEFAULT_HOTEL_SETTINGS},analytics:null,salesReport:null,salesReportPeriod:"today",staffMembers:[],staffManagementError:"",orderHasMore:false};
+    return {orders:[],feedback:[],offers:[],coupons:[],addedDishes:[],removedDishIds:[],menuCategories:[],hotelName:DEFAULT_HOTEL_NAME,hotelSettings:{...DEFAULT_HOTEL_SETTINGS},analytics:null,salesReport:null,salesReportPeriod:"today",staffMembers:[],staffManagementError:"",orderHasMore:false};
   }
 }
 function syncMenuCategories() {
@@ -164,7 +177,8 @@ function customerOrderStatusMessage(status) {
     new:"Your order has been received. The kitchen will start shortly.",
     preparing:"Your order is being prepared.",
     ready:"Your order is ready to be served.",
-    served:"Your order has been served."
+    served:"Your order has been served.",
+    cancelled:"Your order has been cancelled."
   })[status]||"Your order status is unavailable.";
 }
 function renderCustomerOrderStatus() {
@@ -179,38 +193,164 @@ function renderCustomerOrderStatus() {
     }
     return;
   }
-  const statusLabels={new:"Received",preparing:"Preparing",ready:"Ready",served:"Served"};
+  const statusLabels={new:"Received",preparing:"Preparing",ready:"Ready",served:"Served",cancelled:"Cancelled"};
   const status=statusLabels[customerTrackedOrder.status]?customerTrackedOrder.status:"unknown";
   const label=statusLabels[customerTrackedOrder.status]||"Status unavailable";
   const table=customerTrackedOrder.table==null||customerTrackedOrder.table===""?"—":escapeHtml(customerTrackedOrder.table);
   const upiId=String(state.hotelSettings.upi_id||"").trim();
   const qrUrl=safeHttpsUrl(state.hotelSettings.upi_qr_url||"");
-  const paymentInfo=customerTrackedOrder.payment==="Online"&&(upiId||qrUrl)?`<div class="order-payment-details"><b>Pay online to ${escapeHtml(hotelName)}</b>${upiId?`<p>UPI ID: <strong>${escapeHtml(upiId)}</strong></p><a class="button button-outline" href="upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(hotelName)}&am=${encodeURIComponent(customerTrackedOrder.total||0)}&cu=INR&tn=${encodeURIComponent(`Order ${customerTrackedOrder.number}`)}">Pay with UPI</a>`:""}${qrUrl?`<img src="${escapeHtml(qrUrl)}" alt="UPI payment QR code" class="upi-qr-image">`:""}</div>`:"";
-  panel.innerHTML=`<div class="customer-order-status-head"><strong>Order ${escapeHtml(customerTrackedOrder.number)}</strong><span class="customer-order-status-badge ${status}">${label}</span></div><p>${customerOrderStatusMessage(customerTrackedOrder.status)}</p><small>Table ${table}</small>${paymentInfo}${customerTrackingError?`<small class="customer-order-status-error">${customerTrackingError}</small>`:""}`;
+  const paymentInfo=customerTrackedOrder.status!=="cancelled"&&customerTrackedOrder.payment==="Online"&&(upiId||qrUrl)?`<div class="order-payment-details"><b>Pay online to ${escapeHtml(hotelName)}</b>${upiId?`<p>UPI ID: <strong>${escapeHtml(upiId)}</strong></p><a class="button button-outline" href="upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(hotelName)}&am=${encodeURIComponent(customerTrackedOrder.total||0)}&cu=INR&tn=${encodeURIComponent(`Order ${customerTrackedOrder.number}`)}">Pay with UPI</a>`:""}${qrUrl?`<img src="${escapeHtml(qrUrl)}" alt="UPI payment QR code" class="upi-qr-image">`:""}</div>`:"";
+  const cancelButton=customerTrackedOrder.status==="new"?`<button type="button" class="button button-outline button-small customer-cancel-button" data-cancel-customer-order ${customerCancellationPending?"disabled":""}>${customerCancellationPending?"Cancelling…":"Cancel order"}</button>`:"";
+  const refundNote=customerTrackedOrder.status==="cancelled"?`<small class="customer-order-cancel-note">Online refunds, if applicable, are handled manually by hotel staff.</small>`:"";
+  panel.innerHTML=`<div class="customer-order-status-head"><strong>Order ${escapeHtml(customerTrackedOrder.number)}</strong><span class="customer-order-status-badge ${status}">${label}</span></div><p>${customerOrderStatusMessage(customerTrackedOrder.status)}</p><small>Table ${table}</small>${paymentInfo}${cancelButton}${refundNote}${customerTrackingError?`<small class="customer-order-status-error">${customerTrackingError}</small>`:""}`;
   panel.hidden=false;
 }
-function loadCustomerTrackingToken() {
+function renderCustomerOrderHistory() {
+  const container=document.getElementById("customer-order-history-list");
+  if(!container)return;
+  if(staffRole){
+    container.innerHTML=`<div class="customer-history-empty">Order history is available in the customer view.</div>`;
+    return;
+  }
+  if(customerOrderHistoryLoading){
+    container.innerHTML=`<div class="customer-history-empty">Loading your recent orders…</div>`;
+    return;
+  }
+  if(customerOrderStorageError||customerOrderHistoryError){
+    container.innerHTML=`<div class="customer-history-empty">${escapeHtml(customerOrderStorageError||customerOrderHistoryError)}</div>`;
+    return;
+  }
+  const orders=(backend&&backend.enabled?customerOrderHistory:state.orders).slice().sort((a,b)=>new Date(b.createdAt)-new Date(a.createdAt)).slice(0,10);
+  if(!orders.length){
+    container.innerHTML=`<div class="customer-history-empty">Orders placed from this browser will appear here.</div>`;
+    return;
+  }
+  container.innerHTML=orders.map(order=>{
+    const items=Array.isArray(order.items)?order.items.map(item=>`${item.qty} × ${item.name}`).join(", "):"";
+    const createdAt=new Date(order.createdAt);
+    const date=Number.isNaN(createdAt.getTime())?"":createdAt.toLocaleString("en-IN",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"});
+    const status=order.status||"unknown";
+    const cancelButton=status==="new"?`<button type="button" class="button button-small button-cancel" data-cancel-history-token="${escapeHtml(order.trackingToken||"")}" data-cancel-history-id="${escapeHtml(order.id||"")}" ${customerCancellationPending?"disabled":""}>Cancel order</button>`:"";
+    const table=order.table==null||order.table===""?"—":escapeHtml(order.table);
+    const refundNote=status==="cancelled"&&order.payment==="Online"&&order.paid?`<small class="customer-order-cancel-note">Any refund is handled manually by hotel staff.</small>`:"";
+    return `<article class="customer-history-card"><div class="customer-history-card-head"><strong>Order ${escapeHtml(order.number||"—")}</strong><span class="status-badge ${escapeHtml(status)}">${escapeHtml(orderStatusLabel(status))}</span></div><small>${escapeHtml(date)} · Table ${table}</small><p>${escapeHtml(items)}</p>${refundNote}<div class="customer-history-card-foot"><strong>${formatMoney(order.total||0)}</strong>${cancelButton}</div></article>`;
+  }).join("");
+}
+function loadCustomerOrderTokens() {
   try{
-    const token=sessionStorage.getItem(ORDER_TRACKING_STORAGE_KEY);
-    if(!token)return null;
-    if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(token)){
-      console.warn("Ignoring an invalid saved order tracking token.");
-      sessionStorage.removeItem(ORDER_TRACKING_STORAGE_KEY);
-      return null;
+    const serialized=localStorage.getItem(CUSTOMER_ORDER_HISTORY_STORAGE_KEY);
+    if(!serialized){
+      const currentToken=localStorage.getItem(ORDER_TRACKING_STORAGE_KEY);
+      customerOrderTokens=currentToken&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(currentToken)?[currentToken]:[];
+      customerOrderStorageError="";
+      return customerOrderTokens;
     }
-    return token;
+    const parsed=JSON.parse(serialized);
+    if(!parsed||parsed.format!=="im-hotel-order-history"||parsed.version!==1||!Array.isArray(parsed.tokens)||parsed.tokens.length>MAX_CUSTOMER_ORDER_HISTORY||parsed.tokens.some(token=>typeof token!=="string"||! /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(token))){
+      throw new Error("Saved customer order history has an unsupported format.");
+    }
+    customerOrderTokens=[...new Set(parsed.tokens)];
+    customerOrderStorageError="";
+    return customerOrderTokens;
   }catch(error){
-    console.error("Could not read the saved order tracking token.",error);
+    console.error("Could not read saved customer order history.",error);
+    customerOrderTokens=[];
+    customerOrderStorageError="Saved order history could not be read on this browser.";
+    return customerOrderTokens;
+  }
+}
+function rememberCustomerOrderToken(token) {
+  if(typeof token!=="string"||! /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(token)){
+    console.error("Could not save an invalid order tracking token.");
+    customerOrderStorageError="This order could not be added to browser history.";
+    return false;
+  }
+  const existing=loadCustomerOrderTokens();
+  if(customerOrderStorageError)return false;
+  const tokens=[token,...existing.filter(item=>item!==token)].slice(0,MAX_CUSTOMER_ORDER_HISTORY);
+  try{
+    localStorage.setItem(CUSTOMER_ORDER_HISTORY_STORAGE_KEY,JSON.stringify({format:"im-hotel-order-history",version:1,tokens}));
+    customerOrderTokens=tokens;
+    customerOrderStorageError="";
+    return true;
+  }catch(error){
+    console.error("Could not save customer order history.",error);
+    customerOrderStorageError="Order history could not be saved on this browser.";
+    return false;
+  }
+}
+async function refreshCustomerOrderHistory() {
+  if(customerHistoryRequestActive){
+    customerHistoryRefreshQueued=true;
+    return;
+  }
+  customerHistoryRequestActive=true;
+  customerOrderHistoryLoading=true;
+  renderCustomerOrderHistory();
+  try{
+    if(backend&&backend.enabled){
+      if(!backendReady)throw new Error("The hotel server is not ready.");
+      const tokens=loadCustomerOrderTokens();
+      if(customerOrderStorageError)throw new Error(customerOrderStorageError);
+      customerOrderHistory=tokens.length?await backend.getCustomerOrderHistory(tokens):[];
+    }else{
+      customerOrderHistory=state.orders.slice();
+    }
+    customerOrderHistoryError="";
+    if(customerTrackingToken){
+      const current=customerOrderHistory.find(order=>order.trackingToken===customerTrackingToken);
+      if(current)customerTrackedOrder={...customerTrackedOrder,...current};
+    }
+  }catch(error){
+    console.error("Could not refresh customer order history.",error);
+    customerOrderHistoryError="Order history could not be refreshed. Try again.";
+  }finally{
+    customerOrderHistoryLoading=false;
+    customerHistoryRequestActive=false;
+    renderCustomerOrderHistory();
+    renderCustomerOrderStatus();
+    if(customerHistoryRefreshQueued){
+      customerHistoryRefreshQueued=false;
+      refreshCustomerOrderHistory();
+    }
+  }
+}
+function loadCustomerTrackingToken() {
+  let token=null;
+  try{token=localStorage.getItem(ORDER_TRACKING_STORAGE_KEY);}catch(error){console.error("Could not read the saved order tracking token.",error);}
+  if(!token){
+    try{
+      token=sessionStorage.getItem(ORDER_TRACKING_STORAGE_KEY);
+      if(token)localStorage.setItem(ORDER_TRACKING_STORAGE_KEY,token);
+    }catch(error){console.error("Could not read the session order tracking token.",error);}
+  }
+  if(!token){
+    const tokens=loadCustomerOrderTokens();
+    token=tokens[0]||null;
+    if(token){
+      try{localStorage.setItem(ORDER_TRACKING_STORAGE_KEY,token);}catch(error){console.error("Could not restore the latest order tracking token.",error);}
+    }
+  }
+  if(!token)return null;
+  if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(token)){
+    console.warn("Ignoring an invalid saved order tracking token.");
+    try{localStorage.removeItem(ORDER_TRACKING_STORAGE_KEY);}catch(error){console.error("Could not remove the invalid local tracking token.",error);}
+    try{sessionStorage.removeItem(ORDER_TRACKING_STORAGE_KEY);}catch(error){console.error("Could not remove the invalid session tracking token.",error);}
     return null;
   }
+  return token;
 }
 function saveCustomerTrackingToken(token) {
   customerTrackingToken=token;
-  try{
-    sessionStorage.setItem(ORDER_TRACKING_STORAGE_KEY,token);
+  let savedLocally=false;
+  let savedInSession=false;
+  try{localStorage.setItem(ORDER_TRACKING_STORAGE_KEY,token);savedLocally=true;}catch(error){console.error("Could not save the local order tracking token.",error);}
+  try{sessionStorage.setItem(ORDER_TRACKING_STORAGE_KEY,token);savedInSession=true;}catch(error){console.error("Could not save the session order tracking token.",error);}
+  if(savedLocally)rememberCustomerOrderToken(token);
+  else customerOrderStorageError="Order history could not be saved on this browser.";
+  if(savedLocally||savedInSession){
     customerTrackingError="";
-  }catch(error){
-    console.error("Could not save the order tracking token.",error);
+  }else{
     customerTrackingError="Live status will be available only while this page stays open.";
   }
 }
@@ -220,13 +360,15 @@ async function refreshCustomerOrderStatus() {
   customerTrackingRequestActive=true;
   try{
     const order=await backend.getOrderStatus(trackingToken);
-    if(trackingToken!==customerTrackingToken)return;
+    if(trackingToken!==customerTrackingToken||customerCancellationPending)return;
     const previousStatus=customerTrackedOrder&&customerTrackedOrder.status;
     customerTrackedOrder={...customerTrackedOrder,...order};
+    customerOrderHistory=customerOrderHistory.map(item=>item.trackingToken===trackingToken?{...item,...order}:item);
     customerTrackingError="";
     renderCustomerOrderStatus();
+    renderCustomerOrderHistory();
     if(previousStatus&&previousStatus!==order.status)showToast(customerOrderStatusMessage(order.status));
-    if(order.status==="served"&&customerTrackingTimer){
+    if(["served","cancelled"].includes(order.status)&&customerTrackingTimer){
       clearInterval(customerTrackingTimer);
       customerTrackingTimer=null;
     }
@@ -236,6 +378,55 @@ async function refreshCustomerOrderStatus() {
     renderCustomerOrderStatus();
   }finally{
     customerTrackingRequestActive=false;
+  }
+}
+async function cancelCustomerOrder(trackingToken=customerTrackingToken,orderId=null) {
+  const order=trackingToken
+  ?customerOrderHistory.find(item=>item.trackingToken===trackingToken)||(customerTrackedOrder&&customerTrackedOrder.trackingToken===trackingToken?customerTrackedOrder:null)
+  :state.orders.find(item=>item.id===orderId)||customerOrderHistory.find(item=>item.id===orderId)||(!orderId?customerTrackedOrder:null);
+  if(!order||order.status!=="new"||customerCancellationPending)return;
+  if(!window.confirm(`Cancel order ${order.number}? If you already paid online, hotel staff must handle the refund manually.`))return;
+  customerCancellationPending=true;
+  renderCustomerOrderStatus();
+  renderCustomerOrderHistory();
+  try{
+    let cancelledOrder;
+    if(backend&&backend.enabled){
+      if(!backendReady||!trackingToken)throw new Error("Order tracking is not ready. Please try again.");
+      cancelledOrder=await backend.cancelCustomerOrder(trackingToken);
+    }else{
+      const localOrder=state.orders.find(item=>item.id===order.id);
+      if(!localOrder||localOrder.status!=="new")throw new Error("This order can no longer be cancelled.");
+      localOrder.status="cancelled";
+      if(!saveState()){
+        localOrder.status="new";
+        throw new Error("Could not save the cancellation. Please try again.");
+      }
+      cancelledOrder=localOrder;
+    }
+    customerOrderHistory=customerOrderHistory.map(item=>(item.id===order.id||(trackingToken&&item.trackingToken===trackingToken))?{...item,...cancelledOrder,status:"cancelled"}:item);
+    state.orders=state.orders.map(item=>item.id===order.id?{...item,...cancelledOrder,status:"cancelled"}:item);
+    if(customerTrackedOrder&&(customerTrackedOrder.id===order.id||(trackingToken&&customerTrackedOrder.trackingToken===trackingToken))){
+      customerTrackedOrder={...customerTrackedOrder,...cancelledOrder,status:"cancelled"};
+    }
+    if(trackingToken===customerTrackingToken&&customerTrackingTimer){
+      clearInterval(customerTrackingTimer);
+      customerTrackingTimer=null;
+    }
+    renderAllViews();
+    showToast(`Order ${order.number} cancelled.`);
+    if(backend&&backend.enabled)await refreshCustomerOrderHistory();
+  }catch(error){
+    console.error("Could not cancel customer order.",error);
+    showToast(error.message||"Could not cancel order. Please contact hotel staff.");
+    if(backend&&backend.enabled){
+      await refreshCustomerOrderHistory();
+      if(trackingToken===customerTrackingToken)await refreshCustomerOrderStatus();
+    }
+  }finally{
+    customerCancellationPending=false;
+    renderCustomerOrderStatus();
+    renderCustomerOrderHistory();
   }
 }
 function startCustomerOrderTracking() {
@@ -249,6 +440,7 @@ function init() {
   renderHotelSettingsForm();
   renderRestaurantStatus();
   initOfferForm();
+  initCouponForm();
   scheduleOfferExpiryRefresh();
   document.getElementById("table-label").textContent = "Table " + tableDisplay();
   document.getElementById("cart-table-label").textContent = tableDisplay();
@@ -343,6 +535,12 @@ async function refreshBackendData() {
     state.offers=[];
     offerSetupMissing=true;
   }
+  try{
+    state.coupons=await backend.loadCoupons(staffRole==="owner");
+  }catch(error){
+    console.warn("The coupons table is missing.",error);
+    state.coupons=[];
+  }
   Object.keys(cart).forEach(id=>{if(!currentIds.has(id))delete cart[id];});
   if(!MENU.some(item=>item.category===selectedCategory))selectedCategory="All";
   renderCategories();
@@ -402,6 +600,13 @@ async function handleRealtimeEvent(table,payload) {
     renderAllViews();
     return;
   }
+  if(table==="coupons"){
+    const id=row&&row.id;
+    if(id)state.coupons=state.coupons.filter(coupon=>coupon.id!==id);
+    if(!deleted&&row)state.coupons=[row,...state.coupons];
+    renderAllViews();
+    return;
+  }
   if(table==="orders"){
     const id=row&&row.id;
     if(id){
@@ -458,6 +663,7 @@ async function connectBackend(requestedView) {
     if(!staffRole){
       customerTrackingToken=loadCustomerTrackingToken();
       if(customerTrackingToken)startCustomerOrderTracking();
+      await refreshCustomerOrderHistory();
     }
     renderRestaurantStatus();
     renderCart();
@@ -521,6 +727,9 @@ async function signOutStaff() {
     state.feedback=[];
     setStaffProfile();
     await refreshBackendData();
+    customerTrackingToken=loadCustomerTrackingToken();
+    if(customerTrackingToken)startCustomerOrderTracking();
+    await refreshCustomerOrderHistory();
     changeView("customer");
     showToast("Staff account signed out.");
   }catch(error){
@@ -605,11 +814,53 @@ function isOfferCurrent(offer) {
   return offer.status==="active"&&offer.start_date<=today&&offer.end_date>=today;
 }
 function getBestOfferDiscount(subtotal) {
-  return (state.offers||[]).filter(isOfferCurrent).reduce((best,offer)=>{
+  const offerDiscount=(state.offers||[]).filter(isOfferCurrent).reduce((best,offer)=>{
     const value=Number(offer.discount_value)||0;
     const discount=offer.discount_type==="percentage"?Math.round(subtotal*value/100):Math.round(value);
     return Math.max(best,Math.min(subtotal,discount));
   },0);
+  const couponDiscount=getCouponDiscount(subtotal);
+  return Math.max(offerDiscount,couponDiscount);
+}
+function getCouponDiscount(subtotal) {
+  if(!couponApplied)return 0;
+  const coupon=(state.coupons||[]).find(item=>String(item.code||"").toUpperCase()===String(couponApplied).toUpperCase()&&item.status==="active"&&item.start_date<=todayDateValue()&&item.end_date>=todayDateValue());
+  if(!coupon||subtotal<Number(coupon.minimum_subtotal||0)||coupon.used_count>=coupon.usage_limit)return 0;
+  let discount=coupon.discount_type==="percentage"?Math.round(subtotal*Number(coupon.discount_value)/100):Math.round(Number(coupon.discount_value));
+  if(Number(coupon.maximum_discount||0)>0)discount=Math.min(discount,Number(coupon.maximum_discount));
+  return Math.min(subtotal,discount);
+}
+function isCouponUsed(code=couponApplied) {
+  try{return Boolean(code)&&localStorage.getItem(`${COUPON_USED_KEY}-${code}`)==="true";}
+  catch(error){return false;}
+}
+function markCouponUsed(code=couponApplied) {
+  try{if(code)localStorage.setItem(`${COUPON_USED_KEY}-${code}`,"true");}
+  catch(error){console.error("Could not remember coupon use.",error);}
+}
+function applyCoupon() {
+  const input=document.getElementById("coupon-code");
+  const message=document.getElementById("coupon-message");
+  const code=input.value.trim().toUpperCase();
+  if(!code)return;
+  const coupon=(state.coupons||[]).find(item=>String(item.code||"").toUpperCase()===code&&item.status==="active"&&item.start_date<=todayDateValue()&&item.end_date>=todayDateValue());
+  if(!coupon){couponApplied="";message.textContent="Invalid or expired coupon code.";message.className="coupon-message error";renderCart();return;}
+  if(isCouponUsed(code)){couponApplied="";message.textContent="This coupon has already been used.";message.className="coupon-message error";renderCart();return;}
+  const subtotal=Object.entries(cart).reduce((sum,[id,qty])=>{const item=MENU.find(dish=>dish.id===id);return sum+(item?item.price*qty:0);},0);
+  if(subtotal<Number(coupon.minimum_subtotal||0)){
+    couponApplied="";
+    message.textContent=`Minimum booking amount is ${formatMoney(coupon.minimum_subtotal||0)}.`;
+    message.className="coupon-message error";
+    renderCart();
+    return;
+  }
+  if(coupon.used_count>=coupon.usage_limit){couponApplied="";message.textContent="This coupon has reached its usage limit.";message.className="coupon-message error";renderCart();return;}
+  couponApplied=code;
+  input.value=code;
+  const discountText=coupon.discount_type==="percentage"?`${coupon.discount_value}% off`:`${formatMoney(coupon.discount_value)} off`;
+  message.textContent=`Coupon applied: ${discountText}${Number(coupon.maximum_discount||0)>0?`, up to ${formatMoney(coupon.maximum_discount)}`:""}.`;
+  message.className="coupon-message success";
+  renderCart();
 }
 function offerDiscountLabel(offer) {
   return offer.discount_type==="percentage"?`${offer.discount_value}% OFF`:`${formatMoney(offer.discount_value)} OFF`;
@@ -638,6 +889,85 @@ function renderAdminOffers() {
     const label=current?"Active":offer.status==="inactive"?"Inactive":"Expired";
     return `<article class="admin-offer-row">${offer.banner_image?`<img class="admin-offer-image" src="${escapeHtml(offer.banner_image)}" alt="">`:`<span class="admin-offer-placeholder" aria-hidden="true">✦</span>`}<div class="admin-offer-info"><b>${escapeHtml(offer.title)}</b><small>${escapeHtml(offerDiscountLabel(offer))} · ${escapeHtml(offer.start_date)} – ${escapeHtml(offer.end_date)}</small></div><span class="admin-offer-status ${label.toLowerCase()}">${label}</span><button class="offer-toggle-button" type="button" data-offer-status="${escapeHtml(offer.id)}" data-next-status="${offer.status==="active"?"inactive":"active"}" aria-label="${offer.status==="active"?"Deactivate":"Activate"} ${escapeHtml(offer.title)}">${offer.status==="active"?"Deactivate":"Activate"}</button></article>`;
   }).join(""):`<p class="offer-list-empty">No offers yet. Create your first offer above.</p>`;
+}
+function initCouponForm() {
+  const today=todayDateValue();
+  const start=document.getElementById("coupon-admin-start");
+  const end=document.getElementById("coupon-admin-end");
+  start.min=today;start.value=today;end.min=today;end.value=today;
+  start.addEventListener("change",()=>{end.min=start.value||today;if(end.value<end.min)end.value=end.min;});
+  document.getElementById("coupon-admin-status").addEventListener("change",event=>{document.getElementById("coupon-admin-status-label").textContent=event.target.checked?"Active":"Inactive";});
+  document.getElementById("coupon-admin-code").addEventListener("input",event=>{event.target.value=event.target.value.toUpperCase().replace(/\s+/g,"");});
+  document.getElementById("reset-coupon").addEventListener("click",()=>setTimeout(()=>{
+    const status=document.getElementById("coupon-admin-status");
+    document.getElementById("coupon-admin-status-label").textContent=status.checked?"Active":"Inactive";
+    document.getElementById("coupon-admin-max").value="500";
+    document.getElementById("coupon-admin-min").value="1000";
+    document.getElementById("coupon-admin-limit").value="1";
+    start.value=today;end.value=today;
+  },0));
+  document.getElementById("coupon-form").addEventListener("submit",saveCoupon);
+  document.getElementById("admin-coupon-list").addEventListener("click",event=>{
+    const button=event.target.closest("[data-coupon-status]");
+    if(button)changeCouponStatus(button.dataset.couponStatus,button.dataset.nextStatus);
+  });
+}
+function renderAdminCoupons() {
+  const coupons=state.coupons||[];
+  document.getElementById("coupon-count").textContent=`${coupons.length} coupon${coupons.length===1?"":"s"}`;
+  document.getElementById("admin-coupon-list").innerHTML=coupons.length?coupons.map(coupon=>{
+    const discount=coupon.discount_type==="percentage"?`${coupon.discount_value}% off`:`${formatMoney(coupon.discount_value)} off`;
+    const details=`${discount} · min ${formatMoney(coupon.minimum_subtotal||0)} · used ${coupon.used_count}/${coupon.usage_limit}`;
+    return `<article class="admin-offer-row"><span class="admin-offer-placeholder" aria-hidden="true">%</span><div class="admin-offer-info"><b>${escapeHtml(coupon.code)}</b><small>${escapeHtml(details)} · ${escapeHtml(coupon.start_date)} – ${escapeHtml(coupon.end_date)}</small></div><span class="admin-offer-status ${coupon.status==="active"?"active":"inactive"}">${coupon.status==="active"?"Active":"Inactive"}</span><button class="offer-toggle-button" type="button" data-coupon-status="${escapeHtml(coupon.id)}" data-next-status="${coupon.status==="active"?"inactive":"active"}">${coupon.status==="active"?"Deactivate":"Activate"}</button></article>`;
+  }).join(""):`<p class="offer-list-empty">No coupons yet. Create your first coupon above.</p>`;
+}
+async function saveCoupon(event) {
+  event.preventDefault();
+  const message=document.getElementById("coupon-form-message");
+  const button=document.getElementById("save-coupon");
+  const coupon={
+    code:document.getElementById("coupon-admin-code").value.trim().toUpperCase(),
+    discount_type:document.getElementById("coupon-admin-type").value,
+    discount_value:Number(document.getElementById("coupon-admin-value").value),
+    maximum_discount:Number(document.getElementById("coupon-admin-max").value||0),
+    minimum_subtotal:Number(document.getElementById("coupon-admin-min").value||0),
+    usage_limit:Number(document.getElementById("coupon-admin-limit").value),
+    start_date:document.getElementById("coupon-admin-start").value,
+    end_date:document.getElementById("coupon-admin-end").value,
+    status:document.getElementById("coupon-admin-status").checked?"active":"inactive"
+  };
+  if(!/^[A-Z0-9-]{3,20}$/.test(coupon.code)){message.textContent="Use 3–20 letters, numbers or hyphens.";message.className="offer-form-message error";return;}
+  if(!Number.isFinite(coupon.discount_value)||coupon.discount_value<=0||(coupon.discount_type==="percentage"&&coupon.discount_value>100)){message.textContent="Enter a valid discount value.";message.className="offer-form-message error";return;}
+  if(!Number.isInteger(coupon.usage_limit)||coupon.usage_limit<1||coupon.minimum_subtotal<0||coupon.maximum_discount<0){message.textContent="Enter valid limit and amount values.";message.className="offer-form-message error";return;}
+  if(!coupon.start_date||!coupon.end_date||coupon.start_date<todayDateValue()||coupon.end_date<coupon.start_date){message.textContent="Choose valid coupon dates.";message.className="offer-form-message error";return;}
+  if(backend&&backend.enabled&&(!backendReady||staffRole!=="owner")){message.textContent="Sign in as the owner to manage coupons.";message.className="offer-form-message error";return;}
+  button.disabled=true;message.textContent="";message.className="offer-form-message";
+  try{
+    if(backend&&backend.enabled){
+      await backend.addCoupon(coupon);
+    }else{
+      const saved={...coupon,id:crypto.randomUUID(),used_count:0,created_at:new Date().toISOString()};
+      state.coupons=[saved,...state.coupons];
+      saveState();
+    }
+    document.getElementById("coupon-form").reset();
+    message.textContent="Coupon saved successfully.";message.className="offer-form-message success";
+    renderAllViews();
+  }catch(error){
+    console.error("Could not save coupon.",error);message.textContent=error.message||"Could not save coupon.";message.className="offer-form-message error";
+  }finally{button.disabled=false;}
+}
+async function changeCouponStatus(id,status) {
+  try{
+    if(backend&&backend.enabled){
+      if(!backendReady||staffRole!=="owner")throw new Error("Sign in as the owner to manage coupons.");
+      await backend.updateCouponStatus(id,status);
+    }else{
+      state.coupons=state.coupons.map(coupon=>coupon.id===id?{...coupon,status}:coupon);
+      saveState();
+    }
+    renderAllViews();showToast(`Coupon ${status==="active"?"activated":"deactivated"}.`);
+  }catch(error){console.error("Could not update coupon.",error);showToast(error.message||"Could not update coupon.");}
 }
 function initOfferForm() {
   const form=document.getElementById("offer-form");
@@ -782,9 +1112,16 @@ function renderCart() {
   document.getElementById("cart-count").textContent = count;
   document.getElementById("cart-subtotal").textContent = formatMoney(subtotal);
   document.getElementById("cart-discount").textContent = `−${formatMoney(discount)}`;
+  const offerDiscount=(state.offers||[]).filter(isOfferCurrent).reduce((best,offer)=>{
+    const value=Number(offer.discount_value)||0;
+    const offerValue=offer.discount_type==="percentage"?Math.round(subtotal*value/100):Math.round(value);
+    return Math.max(best,Math.min(subtotal,offerValue));
+  },0);
+  document.getElementById("cart-discount-label").textContent=discount>0&&getCouponDiscount(subtotal)>=offerDiscount&&couponApplied?"Coupon discount":"Offer discount";
   document.getElementById("cart-discount-row").hidden=discount===0;
   document.getElementById("cart-tax").textContent = formatMoney(tax);
   document.getElementById("cart-total").textContent = formatMoney(subtotal-discount+tax);
+  document.getElementById("apply-coupon").textContent=couponApplied?"Remove":"Apply";
   document.getElementById("place-order").disabled = count===0||!isRestaurantOpen()||(backend&&backend.enabled&&!backendReady);
   document.getElementById("cart-items").innerHTML = count ? entries.map(([id,qty])=>{
     const item=MENU.find(dish=>dish.id===id);
@@ -793,14 +1130,44 @@ function renderCart() {
 }
 function renderAllViews() {
   renderCustomerOrderStatus();
+  renderCustomerOrderHistory();
   renderCustomerOffers();
   renderKitchen();
   renderCounter();
   renderAdmin();
 }
-function orderStatusLabel(status) { return ({new:"New",preparing:"Preparing",ready:"Ready",served:"Served"})[status] || status; }
+function orderStatusLabel(status) { return ({new:"New",preparing:"Preparing",ready:"Ready",served:"Served",cancelled:"Cancelled"})[status] || status; }
+async function cancelKitchenOrderFromView(orderId,button) {
+  const order=state.orders.find(item=>item.id===orderId);
+  if(!order||order.archivedAt||!["new","preparing","ready"].includes(order.status))return;
+  const refundNotice=order.payment==="Online"&&order.paid?" If payment was received, the refund must be handled manually.":"";
+  if(!window.confirm(`Cancel order ${order.number}?${refundNotice}`))return;
+  button.disabled=true;
+  try{
+    let cancelledOrder;
+    if(backend&&backend.enabled){
+      if(!backendReady)throw new Error("The hotel server is not ready. Please try again.");
+      cancelledOrder=await backend.cancelKitchenOrder(orderId);
+    }else{
+      const previousStatus=order.status;
+      order.status="cancelled";
+      if(!saveState()){
+        order.status=previousStatus;
+        throw new Error("Could not save the cancellation. Please try again.");
+      }
+      cancelledOrder=order;
+    }
+    state.orders=state.orders.map(item=>item.id===cancelledOrder.id?cancelledOrder:item);
+    renderAllViews();
+    showToast(`Order ${order.number} cancelled.`);
+  }catch(error){
+    console.error("Could not cancel kitchen order.",error);
+    showToast(error.message||"Could not cancel order.");
+    button.disabled=false;
+  }
+}
 function renderKitchen() {
-  const active = state.orders.filter(order=>!order.archivedAt&&order.status!=="served");
+  const active = state.orders.filter(order=>!order.archivedAt&&order.status!=="served"&&order.status!=="cancelled");
   const counts = {new:0,preparing:0,ready:0};
   active.forEach(order=>counts[order.status]=(counts[order.status]||0)+1);
   document.getElementById("kitchen-count").textContent=counts.new;
@@ -812,20 +1179,22 @@ function renderKitchen() {
     const next=order.status==="new"?"preparing":order.status==="preparing"?"ready":"served";
     const action=order.status==="new"?"Start preparing":order.status==="preparing"?"Mark ready":"Mark served";
     const tableNumber=order.table==null||order.table===""?"—":escapeHtml(order.table);
-    return `<article class="order-card"><div class="order-card-head"><div class="order-card-title"><span class="order-table-badge"><small>TABLE</small><strong>${tableNumber}</strong></span><div><span class="order-number">${escapeHtml(order.number)}</span><span class="order-time">${new Date(order.createdAt).toLocaleTimeString("en-IN",{hour:"2-digit",minute:"2-digit"})}</span></div></div><span class="status-badge ${order.status}">${orderStatusLabel(order.status)}</span></div><div class="order-meta"><span>${escapeHtml(order.customerName||"Guest")} · ${order.items.reduce((sum,item)=>sum+item.qty,0)} items · ${escapeHtml(order.payment)}</span></div><div class="order-item-list">${order.items.map(item=>`<div class="order-item-line"><span>${item.qty} × ${escapeHtml(item.name)}</span><span>${formatMoney(item.price*item.qty)}</span></div>`).join("")}</div><div class="order-card-foot"><span>${order.discount?`<small class="order-discount-note">Discount ${formatMoney(order.discount)}</small>`:""}</span><strong>${formatMoney(order.total)}</strong><button class="button button-small ${next==="served"?"button-outline":"button-success"}" data-status="${escapeHtml(order.id)}" data-next="${next}">${action} <span>→</span></button></div></article>`;
+    return `<article class="order-card"><div class="order-card-head"><div class="order-card-title"><span class="order-table-badge"><small>TABLE</small><strong>${tableNumber}</strong></span><div><span class="order-number">${escapeHtml(order.number)}</span><span class="order-time">${new Date(order.createdAt).toLocaleTimeString("en-IN",{hour:"2-digit",minute:"2-digit"})}</span></div></div><span class="status-badge ${order.status}">${orderStatusLabel(order.status)}</span></div><div class="order-meta"><span>${escapeHtml(order.customerName||"Guest")} · ${order.items.reduce((sum,item)=>sum+item.qty,0)} items · ${escapeHtml(order.payment)}</span></div><div class="order-item-list">${order.items.map(item=>`<div class="order-item-line"><span>${item.qty} × ${escapeHtml(item.name)}</span><span>${formatMoney(item.price*item.qty)}</span></div>`).join("")}</div><div class="order-card-foot"><span>${order.discount?`<small class="order-discount-note">Discount ${formatMoney(order.discount)}</small>`:""}</span><strong>${formatMoney(order.total)}</strong><div class="order-card-actions"><button type="button" class="button button-small button-cancel" data-cancel-order="${escapeHtml(order.id)}">Cancel</button><button type="button" class="button button-small ${next==="served"?"button-outline":"button-success"}" data-status="${escapeHtml(order.id)}" data-next="${next}">${action} <span>→</span></button></div></div></article>`;
   }).join(""):`<div class="empty-state">No active orders. New orders will appear here.</div>`;
 }
 function orderRow(order,includeAction) {
   const time=new Date(order.createdAt).toLocaleTimeString("en-IN",{hour:"2-digit",minute:"2-digit"});
   const items=order.items.map(item=>`${item.qty}× ${item.name}`).join(", ");
   const paid=order.paid;
-  return `<tr><td>${escapeHtml(order.number)}</td><td>${time}</td><td>Table ${escapeHtml(order.table)}</td><td>${escapeHtml(order.customerName||"Guest")}</td><td title="${escapeHtml(items)}">${escapeHtml(items.length>36?items.slice(0,33)+"…":items)}</td><td><span class="pay-tag ${order.payment==="Online"?"online":""}">${escapeHtml(order.payment)}</span></td><td>${formatMoney(order.discount||0)}</td><td>${formatMoney(order.total)}</td><td><span class="status-text ${paid?"":"unpaid"}">${paid?"Paid":"Payment due"}</span></td>${includeAction?`<td>${paid?"":`<button class="table-action" data-paid="${escapeHtml(order.id)}">Mark paid</button>`}</td>`:""}</tr>`;
+  const cancelled=order.status==="cancelled";
+  const paymentStatus=cancelled?`Cancelled · ${paid?"Paid":"Payment due"}`:paid?"Paid":"Payment due";
+  return `<tr><td>${escapeHtml(order.number)}</td><td>${time}</td><td>Table ${escapeHtml(order.table)}</td><td>${escapeHtml(order.customerName||"Guest")}</td><td title="${escapeHtml(items)}">${escapeHtml(items.length>36?items.slice(0,33)+"…":items)}</td><td><span class="pay-tag ${order.payment==="Online"?"online":""}">${escapeHtml(order.payment)}</span></td><td>${formatMoney(order.discount||0)}</td><td>${formatMoney(order.total)}</td><td><span class="status-text ${cancelled?"cancelled":paid?"":"unpaid"}">${paymentStatus}</span></td>${includeAction?`<td>${paid||cancelled?"":`<button class="table-action" data-paid="${escapeHtml(order.id)}">Mark paid</button>`}</td>`:""}</tr>`;
 }
 function renderCounter() {
   const today=new Date().toDateString();
   const visibleOrders=state.orders.filter(order=>!order.archivedAt);
   const todayOrders=visibleOrders.filter(order=>new Date(order.createdAt).toDateString()===today);
-  document.getElementById("counter-orders").textContent=todayOrders.length;
+  document.getElementById("counter-orders").textContent=todayOrders.filter(order=>order.status!=="cancelled").length;
   document.getElementById("counter-cash").textContent=formatMoney(todayOrders.filter(order=>order.payment==="Cash"&&order.paid).reduce((sum,order)=>sum+order.total,0));
   document.getElementById("counter-online").textContent=formatMoney(todayOrders.filter(order=>order.payment==="Online").reduce((sum,order)=>sum+order.total,0));
   const filtered=visibleOrders.filter(order=>counterFilter==="all"||(counterFilter==="paid"?order.paid:!order.paid));
@@ -835,16 +1204,17 @@ function renderCounter() {
 }
 function renderAdmin() {
   const orders=state.orders;
+  const reportableOrders=orders.filter(order=>order.status!=="cancelled");
   const report=state.analytics;
   const revenue=report?Number(report.revenue||0):orders.filter(order=>order.paid).reduce((sum,order)=>sum+order.total,0);
   document.getElementById("admin-revenue").textContent=formatMoney(revenue);
-  document.getElementById("admin-orders").textContent=report?Number(report.order_count||0):orders.length;
-  document.getElementById("admin-average").textContent=formatMoney(report?Number(report.average||0):(orders.length?Math.round(orders.reduce((sum,order)=>sum+order.total,0)/orders.length):0));
+  document.getElementById("admin-orders").textContent=report?Number(report.order_count||0):reportableOrders.length;
+  document.getElementById("admin-average").textContent=formatMoney(report?Number(report.average||0):(reportableOrders.length?Math.round(reportableOrders.reduce((sum,order)=>sum+order.total,0)/reportableOrders.length):0));
   const averageRating=state.feedback.length?state.feedback.reduce((sum,item)=>sum+item.rating,0)/state.feedback.length:0;
   document.getElementById("admin-rating").textContent=state.feedback.length?averageRating.toFixed(1):"—";
   document.getElementById("admin-feedback-count").textContent=state.feedback.length?`${state.feedback.length} guest review${state.feedback.length===1?"":"s"}`:"No feedback yet";
   const popular={};
-  orders.forEach(order=>order.items.forEach(item=>{if(!popular[item.id]){const dish=MENU.find(menuItem=>menuItem.id===item.id);popular[item.id]={qty:0,revenue:0,name:item.name,emoji:dish?.emoji||"🍽️",color:dish?.color||"#e8ecdf",photo:dish?.photo||""};}popular[item.id].qty+=item.qty;popular[item.id].revenue+=item.price*item.qty;}));
+  reportableOrders.forEach(order=>order.items.forEach(item=>{if(!popular[item.id]){const dish=MENU.find(menuItem=>menuItem.id===item.id);popular[item.id]={qty:0,revenue:0,name:item.name,emoji:dish?.emoji||"🍽️",color:dish?.color||"#e8ecdf",photo:dish?.photo||""};}popular[item.id].qty+=item.qty;popular[item.id].revenue+=item.price*item.qty;}));
   const top=report&&Array.isArray(report.popular)?report.popular.map(item=>{const dish=MENU.find(menuItem=>menuItem.id===item.id);return [item.id,{...item,emoji:dish?.emoji||"🍽️",color:dish?.color||"#e8ecdf",photo:dish?.photo||""}];}):Object.entries(popular).sort((a,b)=>b[1].qty-a[1].qty).slice(0,4);
   document.getElementById("popular-dishes").innerHTML=top.length?top.map(([,data])=>`<div class="popular-row"><span class="popular-emoji ${data.photo?"has-photo":""}" style="background:${data.color}">${data.photo?`<img src="${data.photo}" alt="">`:escapeHtml(data.emoji)}</span><span class="popular-info"><b>${escapeHtml(data.name)}</b><small>${data.qty} ordered</small></span><span class="popular-total">${formatMoney(data.revenue)}</span></div>`).join(""):`<div class="table-empty">Popular dishes will show after your first order.</div>`;
   document.getElementById("menu-dish-count").textContent=`${MENU.length} dishes`;
@@ -856,9 +1226,10 @@ function renderAdmin() {
   document.getElementById("feedback-list").innerHTML=state.feedback.length?state.feedback.slice().sort((a,b)=>new Date(b.createdAt)-new Date(a.createdAt)).slice(0,3).map(item=>`<article class="feedback-entry"><div class="feedback-entry-head"><span class="feedback-stars">${"★".repeat(item.rating)}${"☆".repeat(5-item.rating)}</span><time>${new Date(item.createdAt).toLocaleDateString("en-IN",{day:"numeric",month:"short"})}</time></div><p>${escapeHtml(item.message)}</p><div class="feedback-author">${item.phone?escapeHtml(item.phone):"Guest"}${item.optIn?" · Opted in to offers":""}</div></article>`).join(""):`<div class="table-empty">Guest feedback will appear here.</div>`;
   document.getElementById("offer-subscribers").textContent=new Set(state.feedback.filter(item=>item.optIn&&item.phone).map(item=>item.phone)).size;
   renderAdminOffers();
+  renderAdminCoupons();
   renderSalesReport();
   renderStaffManagement();
-  const recent=orders.filter(order=>!order.archivedAt).slice().sort((a,b)=>new Date(b.createdAt)-new Date(a.createdAt)).slice(0,5);
+  const recent=orders.filter(order=>!order.archivedAt&&order.status!=="cancelled").slice().sort((a,b)=>new Date(b.createdAt)-new Date(a.createdAt)).slice(0,5);
   document.getElementById("admin-recent-orders").innerHTML=recent.map(order=>orderRow(order,false)).join("");
   document.getElementById("admin-empty").classList.toggle("hidden",recent.length>0);
   document.getElementById("load-older-admin").hidden=!state.orderHasMore;
@@ -1094,7 +1465,8 @@ async function placeOrder() {
   if(backend&&backend.enabled){
     if(!backendReady){showToast("The hotel server is not ready. Please try again shortly.");return;}
     try{
-      const order=await backend.placeOrder(tableDisplay(),items,selectedPayment,customerName);
+      const couponCode=couponApplied||"";
+      const order=await backend.placeOrder(tableDisplay(),items,selectedPayment,customerName,couponCode);
       state.orders.unshift(order);
       customerTrackedOrder=order;
       if(order.trackingToken){
@@ -1104,10 +1476,16 @@ async function placeOrder() {
         console.error("The order was placed without a tracking token.");
         customerTrackingError="Live order tracking is unavailable. Please ask hotel staff for an update.";
       }
+      customerOrderHistory=[order,...customerOrderHistory.filter(item=>item.trackingToken!==order.trackingToken)];
       cart={};
       customerNameInput.value="";
+      if(couponApplied){markCouponUsed(couponApplied);couponApplied="";}
+      document.getElementById("coupon-code").value="";
+      document.getElementById("coupon-message").textContent="Coupon used successfully.";
+      document.getElementById("coupon-message").className="coupon-message success";
       renderCart();
       renderAllViews();
+      refreshCustomerOrderHistory();
       showToast(`Order ${order.number} sent to the kitchen!`);
     }catch(error){
       console.error("Could not place order.",error);
@@ -1121,9 +1499,14 @@ async function placeOrder() {
   const order={id:`${Date.now()}-${Math.random().toString(36).slice(2,7)}`,number:`MH-${String(state.orders.length+1).padStart(3,"0")}`,table:tableDisplay(),customerName,items,subtotal,discount,tax,total:subtotal-discount+tax,payment:selectedPayment,paid:false,status:"new",archivedAt:null,createdAt:new Date().toISOString()};
   state.orders.push(order);
   customerTrackedOrder=order;
+  customerOrderHistory=[order,...customerOrderHistory];
   saveState();
   cart={};
   customerNameInput.value="";
+  if(couponApplied){markCouponUsed(couponApplied);couponApplied="";}
+  document.getElementById("coupon-code").value="";
+  document.getElementById("coupon-message").textContent="Coupon used successfully.";
+  document.getElementById("coupon-message").className="coupon-message success";
   renderCart();
   renderAllViews();
   showToast(`Order ${order.number} sent to the kitchen!`);
@@ -1432,6 +1815,19 @@ function bindEvents() {
   document.getElementById("category-list").addEventListener("click",event=>{const button=event.target.closest("[data-category]");if(!button)return;selectedCategory=button.dataset.category;renderCategories();renderMenu();});
   document.getElementById("menu-grid").addEventListener("click",event=>{const button=event.target.closest("[data-add]");if(!button)return;const item=MENU.find(dish=>dish.id===button.dataset.add);if(!item||item.available===false){showToast("This dish is sold out.");return;}cart[item.id]=(cart[item.id]||0)+1;renderCart();});
   document.getElementById("cart-items").addEventListener("click",event=>{const button=event.target.closest("[data-qty]");if(!button)return;const id=button.dataset.qty;cart[id]=(cart[id]||0)+Number(button.dataset.delta);if(cart[id]<=0)delete cart[id];renderCart();});
+  document.getElementById("coupon-code").addEventListener("input",event=>{event.target.value=event.target.value.toUpperCase();});
+  document.getElementById("apply-coupon").addEventListener("click",()=>{
+    if(couponApplied){
+      couponApplied="";
+      document.getElementById("coupon-code").value="";
+      const message=document.getElementById("coupon-message");
+      message.textContent="Coupon removed.";
+      message.className="coupon-message";
+      renderCart();
+      return;
+    }
+    applyCoupon();
+  });
   document.querySelectorAll(".payment-option").forEach(button=>button.addEventListener("click",()=>{selectedPayment=button.dataset.payment;document.querySelectorAll(".payment-option").forEach(option=>option.classList.toggle("selected",option===button));}));
   document.getElementById("place-order").addEventListener("click",placeOrder);
   document.getElementById("special-button").addEventListener("click",()=>{const special=MENU.find(item=>item.id==="butter-chicken");if(!special||special.available===false){showToast("Today's special is currently unavailable.");return;}cart["butter-chicken"]=(cart["butter-chicken"]||0)+1;renderCart();document.getElementById("menu-grid").scrollIntoView({behavior:"smooth",block:"center"});showToast("Chef's special added to your order.");});
@@ -1487,7 +1883,34 @@ function bindEvents() {
   document.getElementById("staff-login-form").addEventListener("submit",loginStaff);
   document.getElementById("rating-stars").addEventListener("click",event=>{const button=event.target.closest("[data-rating]");if(!button)return;selectedRating=Number(button.dataset.rating);updateRating();});
   document.getElementById("feedback-form").addEventListener("submit",submitFeedback);
-  document.getElementById("kitchen-orders").addEventListener("click",async event=>{const button=event.target.closest("[data-status]");if(!button)return;const order=state.orders.find(item=>item.id===button.dataset.status);if(!order)return;if(backend&&backend.enabled){try{const updated=await backend.updateOrderStatus(order.id,button.dataset.next);state.orders=state.orders.map(item=>item.id===updated.id?updated:item);renderAllViews();}catch(error){console.error("Could not update kitchen order.",error);showToast(error.message||"Could not update order status.");}return;}order.status=button.dataset.next;saveState();renderAllViews();});
+  document.getElementById("refresh-customer-order-history").addEventListener("click",refreshCustomerOrderHistory);
+  document.getElementById("customer-order-history-list").addEventListener("click",event=>{
+    const button=event.target.closest("[data-cancel-history-token]");
+    if(button)cancelCustomerOrder(button.dataset.cancelHistoryToken||null,button.dataset.cancelHistoryId||null);
+  });
+  document.getElementById("customer-order-status").addEventListener("click",event=>{const button=event.target.closest("[data-cancel-customer-order]");if(button)cancelCustomerOrder();});
+  document.getElementById("kitchen-orders").addEventListener("click",async event=>{
+    const cancel=event.target.closest("[data-cancel-order]");
+    if(cancel){await cancelKitchenOrderFromView(cancel.dataset.cancelOrder,cancel);return;}
+    const button=event.target.closest("[data-status]");
+    if(!button)return;
+    const order=state.orders.find(item=>item.id===button.dataset.status);
+    if(!order)return;
+    if(backend&&backend.enabled){
+      try{
+        const updated=await backend.updateOrderStatus(order.id,button.dataset.next);
+        state.orders=state.orders.map(item=>item.id===updated.id?updated:item);
+        renderAllViews();
+      }catch(error){
+        console.error("Could not update kitchen order.",error);
+        showToast(error.message||"Could not update order status.");
+      }
+      return;
+    }
+    order.status=button.dataset.next;
+    saveState();
+    renderAllViews();
+  });
   document.getElementById("counter-rows").addEventListener("click",async event=>{const button=event.target.closest("[data-paid]");if(!button)return;const order=state.orders.find(item=>item.id===button.dataset.paid);if(!order)return;if(backend&&backend.enabled){try{const updated=await backend.markOrderPaid(order.id);state.orders=state.orders.map(item=>item.id===updated.id?updated:item);renderAllViews();showToast(`${order.number} marked as paid.`);}catch(error){console.error("Could not mark order paid.",error);showToast(error.message||"Could not update payment status.");}return;}order.paid=true;saveState();renderAllViews();showToast(`${order.number} marked as paid.`);});
   document.querySelectorAll(".filter-pill").forEach(button=>button.addEventListener("click",()=>{counterFilter=button.dataset.filter;document.querySelectorAll(".filter-pill").forEach(item=>item.classList.toggle("active",item===button));renderCounter();}));
   document.getElementById("export-orders").addEventListener("click",downloadOrders);

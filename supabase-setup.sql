@@ -65,9 +65,13 @@ alter table public.orders
   add column if not exists discount_amount integer not null default 0 check (discount_amount >= 0);
 alter table public.orders
   add column if not exists archived_at timestamptz;
+alter table public.orders drop constraint if exists orders_check;
 alter table public.orders drop constraint if exists orders_total_check;
 alter table public.orders add constraint orders_total_check
   check (discount_amount <= subtotal and total = greatest(0, subtotal - discount_amount + tax));
+alter table public.orders drop constraint if exists orders_status_check;
+alter table public.orders add constraint orders_status_check
+  check (status in ('new', 'preparing', 'ready', 'served', 'cancelled'));
 create unique index if not exists orders_tracking_token_key
   on public.orders (tracking_token);
 create index if not exists orders_created_at_idx on public.orders (created_at desc);
@@ -126,6 +130,25 @@ create table if not exists public.offers (
 create index if not exists offers_active_dates_idx
   on public.offers (start_date, end_date) where status = 'active';
 
+create table if not exists public.coupons (
+  id uuid primary key default gen_random_uuid(),
+  code text not null unique check (char_length(btrim(code)) between 3 and 20),
+  discount_type text not null check (discount_type in ('percentage', 'fixed')),
+  discount_value numeric(10,2) not null check (discount_value > 0),
+  minimum_subtotal integer not null default 0 check (minimum_subtotal >= 0),
+  maximum_discount integer not null default 0 check (maximum_discount >= 0),
+  usage_limit integer not null default 1 check (usage_limit >= 1),
+  used_count integer not null default 0 check (used_count >= 0),
+  start_date date not null,
+  end_date date not null,
+  status text not null default 'active' check (status in ('active', 'inactive')),
+  created_at timestamptz not null default now(),
+  check (start_date <= end_date),
+  check (discount_type <> 'percentage' or discount_value <= 100)
+);
+create index if not exists coupons_active_dates_idx
+  on public.coupons (code, start_date, end_date) where status = 'active';
+
 insert into public.hotel_settings (id, name)
 values ('main', 'I.M HOTEL')
 on conflict (id) do nothing;
@@ -149,6 +172,7 @@ alter table public.orders enable row level security;
 alter table public.feedback enable row level security;
 alter table public.hotel_settings enable row level security;
 alter table public.offers enable row level security;
+alter table public.coupons enable row level security;
 alter table public.menu_categories enable row level security;
 
 drop policy if exists "staff can read own membership" on public.staff_members;
@@ -244,13 +268,26 @@ create policy "owners can update offers"
   using (public.has_staff_role(array['owner']))
   with check (public.has_staff_role(array['owner']));
 
+drop policy if exists "customers can read active coupons" on public.coupons;
+create policy "customers can read active coupons"
+  on public.coupons for select to anon, authenticated
+  using (status = 'active' and timezone('Asia/Kolkata', now())::date between start_date and end_date);
+
+drop policy if exists "owners can manage coupons" on public.coupons;
+create policy "owners can manage coupons"
+  on public.coupons for all to authenticated
+  using (public.has_staff_role(array['owner']))
+  with check (public.has_staff_role(array['owner']));
+
 grant usage on schema public to anon, authenticated;
-revoke all on public.staff_members, public.menu_items, public.menu_categories, public.orders, public.feedback, public.hotel_settings, public.offers from anon, authenticated;
+revoke all on public.staff_members, public.menu_items, public.menu_categories, public.orders, public.feedback, public.hotel_settings, public.offers, public.coupons from anon, authenticated;
 grant select on public.menu_items to anon, authenticated;
 grant select on public.menu_categories to anon, authenticated;
 grant select on public.staff_members, public.orders, public.feedback to authenticated;
 grant select on public.offers to anon, authenticated;
 grant insert, update on public.offers to authenticated;
+grant select on public.coupons to anon, authenticated;
+grant insert, update, delete on public.coupons to authenticated;
 grant select on public.hotel_settings to anon, authenticated;
 grant insert, update, delete on public.menu_items to authenticated;
 grant insert, update, delete on public.menu_categories to authenticated;
@@ -258,13 +295,15 @@ grant update on public.hotel_settings to authenticated;
 revoke all on function public.has_staff_role(text[]) from public;
 grant execute on function public.has_staff_role(text[]) to authenticated;
 
+drop function if exists public.place_order(text, jsonb, text, text);
 drop function if exists public.place_order(text, jsonb, text);
 
 create or replace function public.place_order(
   p_table_number text,
   p_items jsonb,
   p_payment_method text,
-  p_customer_name text
+  p_customer_name text,
+  p_coupon_code text default ''
 )
 returns public.orders
 language plpgsql
@@ -277,8 +316,10 @@ declare
   calculated_items jsonb;
   calculated_subtotal integer;
   calculated_discount integer;
+  coupon_discount integer := 0;
   calculated_tax integer;
   hotel public.hotel_settings;
+  selected_coupon public.coupons;
   local_now timestamp without time zone := timezone('Asia/Kolkata', now());
   new_order public.orders;
 begin
@@ -354,6 +395,34 @@ begin
   where offer.status = 'active'
     and local_now::date between offer.start_date and offer.end_date;
 
+  if upper(trim(coalesce(p_coupon_code, ''))) <> '' then
+    select * into selected_coupon
+    from public.coupons
+    where upper(code) = upper(trim(p_coupon_code))
+      and status = 'active'
+      and local_now::date between start_date and end_date;
+    if not found then
+      raise exception 'Invalid or expired coupon code';
+    end if;
+    if calculated_subtotal < selected_coupon.minimum_subtotal then
+      raise exception 'Minimum booking amount for this coupon is ₹%', selected_coupon.minimum_subtotal;
+    end if;
+    if selected_coupon.used_count >= selected_coupon.usage_limit then
+      raise exception 'This coupon has reached its usage limit';
+    end if;
+    coupon_discount := case
+      when selected_coupon.discount_type = 'percentage'
+        then round(calculated_subtotal * selected_coupon.discount_value / 100)::integer
+      else round(selected_coupon.discount_value)::integer
+    end;
+    if selected_coupon.maximum_discount > 0 then
+      coupon_discount := least(coupon_discount, selected_coupon.maximum_discount);
+    end if;
+    coupon_discount := least(calculated_subtotal, coupon_discount);
+  end if;
+
+  calculated_discount := greatest(calculated_discount, coupon_discount);
+
   calculated_tax := round((calculated_subtotal - calculated_discount) * 0.05)::integer;
   insert into public.orders (table_number, customer_name, items, subtotal, discount_amount, tax, total, payment_method)
   values (
@@ -367,6 +436,16 @@ begin
     p_payment_method
   )
   returning * into new_order;
+
+  if selected_coupon.id is not null then
+    update public.coupons
+    set used_count = used_count + 1
+    where id = selected_coupon.id
+      and used_count < usage_limit;
+    if not found then
+      raise exception 'This coupon has reached its usage limit';
+    end if;
+  end if;
 
   return new_order;
 end;
@@ -391,6 +470,88 @@ begin
   if not found then
     raise exception 'Order status not found';
   end if;
+end;
+$$;
+
+create or replace function public.get_customer_order_history(p_tracking_tokens uuid[])
+returns setof public.orders
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+begin
+  if p_tracking_tokens is null or cardinality(p_tracking_tokens) > 20 then
+    raise exception 'Order history request is invalid';
+  end if;
+  if array_position(p_tracking_tokens, null) is not null then
+    raise exception 'Order history contains an invalid tracking token';
+  end if;
+
+  return query
+  select orders.*
+  from public.orders
+  where orders.tracking_token = any(p_tracking_tokens)
+  order by orders.created_at desc
+  limit 20;
+end;
+$$;
+
+create or replace function public.cancel_customer_order(p_tracking_token uuid)
+returns public.orders
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  cancelled_order public.orders;
+begin
+  if p_tracking_token is null then
+    raise exception 'Order tracking token is required';
+  end if;
+
+  update public.orders
+  set status = 'cancelled'
+  where tracking_token = p_tracking_token
+    and status = 'new'
+  returning * into cancelled_order;
+
+  if cancelled_order.id is null then
+    if exists (select 1 from public.orders where tracking_token = p_tracking_token) then
+      raise exception 'This order can only be cancelled before the kitchen starts preparing it';
+    end if;
+    raise exception 'Order not found';
+  end if;
+  return cancelled_order;
+end;
+$$;
+
+create or replace function public.cancel_kitchen_order(p_order_id uuid)
+returns public.orders
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  cancelled_order public.orders;
+begin
+  if not public.has_staff_role(array['owner', 'kitchen']) then
+    raise exception 'Kitchen staff access required';
+  end if;
+  if p_order_id is null then
+    raise exception 'Order ID is required';
+  end if;
+
+  update public.orders
+  set status = 'cancelled'
+  where id = p_order_id
+    and status in ('new', 'preparing', 'ready')
+    and archived_at is null
+  returning * into cancelled_order;
+
+  if cancelled_order.id is null then
+    raise exception 'Order not found or can no longer be cancelled';
+  end if;
+  return cancelled_order;
 end;
 $$;
 
@@ -443,6 +604,7 @@ begin
   update public.orders
   set payment_received = true
   where id = p_order_id
+    and status <> 'cancelled'
   returning * into updated_order;
   if updated_order.id is null then
     raise exception 'Order not found';
@@ -482,8 +644,8 @@ begin
 
   select jsonb_build_object(
     'revenue', coalesce(sum(total) filter (where payment_received), 0),
-    'order_count', count(*),
-    'average', coalesce(round(avg(total)), 0),
+    'order_count', count(*) filter (where status <> 'cancelled'),
+    'average', coalesce(round(avg(total) filter (where status <> 'cancelled')), 0),
     'popular', coalesce((
       select jsonb_agg(jsonb_build_object(
         'id', popular.id,
@@ -498,6 +660,7 @@ begin
           sum((item->>'price')::integer * (item->>'qty')::integer) as revenue
         from public.orders archived_order
         cross join lateral jsonb_array_elements(archived_order.items) as expanded(item)
+        where archived_order.status <> 'cancelled'
         group by item->>'id'
         order by sum((item->>'qty')::integer) desc
         limit 4
@@ -595,10 +758,10 @@ begin
     'period', p_period,
     'start_date', start_date,
     'end_date', local_now::date,
-    'order_count', count(*),
+    'order_count', count(*) filter (where orders.status <> 'cancelled'),
     'paid_order_count', count(*) filter (where orders.payment_received),
     'revenue', coalesce(sum(orders.total) filter (where orders.payment_received), 0),
-    'average_order_value', coalesce(round(avg(orders.total) filter (where orders.payment_received)), 0),
+    'average_order_value', coalesce(round(avg(orders.total) filter (where orders.payment_received and orders.status <> 'cancelled')), 0),
     'cash_revenue', coalesce(sum(orders.total) filter (where orders.payment_received and orders.payment_method = 'Cash'), 0),
     'online_revenue', coalesce(sum(orders.total) filter (where orders.payment_received and orders.payment_method = 'Online'), 0),
     'hourly', (
@@ -610,7 +773,7 @@ begin
         from generate_series(0, 23) as generated(hour)
         left join (
           select extract(hour from timezone('Asia/Kolkata', created_at)) as hour,
-            count(*) as order_count,
+            count(*) filter (where status <> 'cancelled') as order_count,
             coalesce(sum(total) filter (where payment_received), 0) as revenue
           from public.orders
           where created_at >= start_at and created_at < end_at
@@ -627,7 +790,7 @@ begin
         from generate_series(start_date::timestamp, local_now::date::timestamp, interval '1 day') as generated(day)
         left join (
           select timezone('Asia/Kolkata', created_at)::date as day,
-            count(*) as order_count,
+            count(*) filter (where status <> 'cancelled') as order_count,
             coalesce(sum(total) filter (where payment_received), 0) as revenue
           from public.orders
           where created_at >= start_at and created_at < end_at
@@ -678,13 +841,19 @@ begin
 end;
 $$;
 
-revoke all on function public.place_order(text, jsonb, text, text) from public;
+revoke all on function public.place_order(text, jsonb, text, text, text) from public;
 revoke all on function public.get_order_status(uuid) from public;
+revoke all on function public.get_customer_order_history(uuid[]) from public, anon, authenticated;
+revoke all on function public.cancel_customer_order(uuid) from public, anon, authenticated;
+revoke all on function public.cancel_kitchen_order(uuid) from public, anon, authenticated;
 revoke all on function public.update_order_status(uuid, text) from public;
 revoke all on function public.mark_order_paid(uuid) from public;
 revoke all on function public.submit_feedback(integer, text, text, boolean) from public;
-grant execute on function public.place_order(text, jsonb, text, text) to anon, authenticated;
+grant execute on function public.place_order(text, jsonb, text, text, text) to anon, authenticated;
 grant execute on function public.get_order_status(uuid) to anon, authenticated;
+grant execute on function public.get_customer_order_history(uuid[]) to anon, authenticated;
+grant execute on function public.cancel_customer_order(uuid) to anon, authenticated;
+grant execute on function public.cancel_kitchen_order(uuid) to authenticated;
 grant execute on function public.update_order_status(uuid, text) to authenticated;
 grant execute on function public.mark_order_paid(uuid) to authenticated;
 grant execute on function public.submit_feedback(integer, text, text, boolean) to anon, authenticated;

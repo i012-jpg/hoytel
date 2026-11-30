@@ -112,6 +112,39 @@
       if(error)throw error;
       return data;
     },
+    async loadCoupons(includeInactive=false) {
+      let query=client.from("coupons").select("*");
+      if(!includeInactive){
+        const parts=new Intl.DateTimeFormat("en-CA",{timeZone:"Asia/Kolkata",year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(new Date());
+        const values=Object.fromEntries(parts.map(part=>[part.type,part.value]));
+        const today=`${values.year}-${values.month}-${values.day}`;
+        query=query.eq("status","active").lte("start_date",today).gte("end_date",today);
+      }
+      const {data,error}=await query.order("created_at",{ascending:false});
+      if(error)throw error;
+      return data;
+    },
+    async addCoupon(coupon) {
+      const {data,error}=await client.from("coupons").insert({
+        code:String(coupon.code).trim().toUpperCase(),
+        discount_type:coupon.discount_type,
+        discount_value:coupon.discount_value,
+        minimum_subtotal:coupon.minimum_subtotal,
+        maximum_discount:coupon.maximum_discount,
+        usage_limit:coupon.usage_limit,
+        used_count:0,
+        start_date:coupon.start_date,
+        end_date:coupon.end_date,
+        status:coupon.status
+      }).select("*").single();
+      if(error)throw error;
+      return data;
+    },
+    async updateCouponStatus(id,status) {
+      const {data,error}=await client.from("coupons").update({status}).eq("id",id).select("*").single();
+      if(error)throw error;
+      return data;
+    },
     async addOffer(offer,bannerFile) {
       let bannerPath=null;
       let bannerImage=null;
@@ -158,8 +191,8 @@
       if(error)throw error;
       return data;
     },
-    async placeOrder(table,items,payment,customerName) {
-      const {data,error}=await client.rpc("place_order",{p_table_number:table,p_items:items.map(item=>({id:item.id,qty:item.qty})),p_payment_method:payment,p_customer_name:customerName});
+    async placeOrder(table,items,payment,customerName,couponCode) {
+      const {data,error}=await client.rpc("place_order",{p_table_number:table,p_items:items.map(item=>({id:item.id,qty:item.qty})),p_payment_method:payment,p_customer_name:customerName,p_coupon_code:couponCode||""});
       if(error)throw error;
       return toOrder(data);
     },
@@ -169,6 +202,21 @@
       const row=Array.isArray(data)?data[0]:data;
       if(!row)throw new Error("Order status could not be found.");
       return {number:row.order_number,table:row.table_number,status:row.status};
+    },
+    async getCustomerOrderHistory(trackingTokens) {
+      const {data,error}=await client.rpc("get_customer_order_history",{p_tracking_tokens:trackingTokens});
+      if(error)throw error;
+      return (data||[]).map(toOrder);
+    },
+    async cancelCustomerOrder(trackingToken) {
+      const {data,error}=await client.rpc("cancel_customer_order",{p_tracking_token:trackingToken});
+      if(error)throw error;
+      return toOrder(data);
+    },
+    async cancelKitchenOrder(id) {
+      const {data,error}=await client.rpc("cancel_kitchen_order",{p_order_id:id});
+      if(error)throw error;
+      return toOrder(data);
     },
     async updateOrderStatus(id,status) {
       const {data,error}=await client.rpc("update_order_status",{p_order_id:id,p_status:status});
@@ -286,7 +334,8 @@
         .on("postgres_changes",{event:"*",schema:"public",table:"menu_items"},payload=>onChange("menu_items",payload))
         .on("postgres_changes",{event:"*",schema:"public",table:"menu_categories"},payload=>onChange("menu_categories",payload))
         .on("postgres_changes",{event:"*",schema:"public",table:"hotel_settings"},payload=>onChange("hotel_settings",payload))
-        .on("postgres_changes",{event:"*",schema:"public",table:"offers"},payload=>onChange("offers",payload));
+        .on("postgres_changes",{event:"*",schema:"public",table:"offers"},payload=>onChange("offers",payload))
+        .on("postgres_changes",{event:"*",schema:"public",table:"coupons"},payload=>onChange("coupons",payload));
       if(includeStaffData){
         channel=channel
           .on("postgres_changes",{event:"*",schema:"public",table:"orders"},payload=>onChange("orders",payload))
