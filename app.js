@@ -49,6 +49,7 @@ let customerHistoryRequestActive = false;
 let customerHistoryRefreshQueued = false;
 let offerExpiryTimer = null;
 let offerSetupMissing = false;
+let couponSetupMissing = false;
 let editingDishId = "";
 let loadingOlderOrders = false;
 let analyticsRefreshTimer = null;
@@ -537,9 +538,16 @@ async function refreshBackendData() {
   }
   try{
     state.coupons=await backend.loadCoupons(staffRole==="owner");
+    couponSetupMissing=false;
   }catch(error){
-    console.warn("The coupons table is missing.",error);
     state.coupons=[];
+    if(error.code==="PGRST205"||error.code==="42P01"){
+      console.warn("The coupons table is missing. Run the updated supabase-setup.sql to enable coupons.",error);
+      couponSetupMissing=true;
+    }else{
+      console.error("Could not load coupons.",error);
+      showToast("Coupons could not be loaded. Please try again or contact the owner.");
+    }
   }
   Object.keys(cart).forEach(id=>{if(!currentIds.has(id))delete cart[id];});
   if(!MENU.some(item=>item.category===selectedCategory))selectedCategory="All";
@@ -914,6 +922,7 @@ function initCouponForm() {
 }
 function renderAdminCoupons() {
   const coupons=state.coupons||[];
+  document.getElementById("coupon-setup-notice").hidden=!couponSetupMissing;
   document.getElementById("coupon-count").textContent=`${coupons.length} coupon${coupons.length===1?"":"s"}`;
   document.getElementById("admin-coupon-list").innerHTML=coupons.length?coupons.map(coupon=>{
     const discount=coupon.discount_type==="percentage"?`${coupon.discount_value}% off`:`${formatMoney(coupon.discount_value)} off`;
